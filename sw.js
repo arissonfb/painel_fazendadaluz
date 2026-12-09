@@ -8,7 +8,7 @@
 //
 // Ao publicar mudanças grandes, altere CACHE_VERSION para limpar as cópias antigas.
 
-const CACHE_VERSION = "painel-20261209b";
+const CACHE_VERSION = "painel-20261209c";
 const SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const FONT_CACHE = `${CACHE_VERSION}-fonts`;
 const NETWORK_TIMEOUT_MS = 6000;

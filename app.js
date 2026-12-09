@@ -1406,7 +1406,23 @@ boot();
 // afetados: a lista abaixo traz os IDs confirmados pelo relatório de recuperação
 // (cruzamento da auditoria de dez/2026 com os backups antigos). É idempotente.
 const SANITARY_DATE_RECOVERY_IDS = new Set([
-  // preencher com os IDs confirmados no relatório de recuperação
+  // Arapey — lançados em 09/12/2026 (auditoria SAN-A-00194..198)
+  "dfb2af79-35ba-44b2-a032-21a34cbe72b7", // Campo 7 · Potenty + Iver 1% + Closantel · 303
+  "d8962777-8ce2-488a-90d6-bc03f2617db2", // Campo 8 · Potenty + Iver 1% + Closantel · 289
+  "e1124f30-e092-4a6f-914a-d2052305defb", // Campo 8 · Potenty · 130
+  "1ff69738-a97d-4ac4-bc93-df9fa6d78826", // Campo 5 · Potenty · 84
+  "a82f601c-31fa-4d6f-a6a2-3ff4cfa67c95", // Cerrillada · Supratick + Abamectina · 668
+  // Chiquita — lançados em 07/12/2026 (auditoria SAN-CH-00259..268)
+  "a45502ae-a6d8-4ad6-a80f-70cbfa084d09", // Alamo · Potenty · 155
+  "65dde474-5256-469a-b3f6-fe057cb63c32", // 3 Do Bido · Potenty · 304
+  "7edaa770-cc9b-4053-92fb-787bec6de8cb", // 3 Da Estancia · Potenty · 104
+  "d30f6d07-b9ba-44a5-a9dd-9ecef9607b19", // 3 Da Estancia · Iver 3,15% · 438 borregas
+  "7deeccca-6c89-476b-a061-0a1d59f2e081", // 3 Da Estancia · Iver 3,15% · 65 borregos
+  "5408b5b6-2355-4e58-8e5a-2977b5348897", // 3 Do Caminho · Iver 3,15% · 585
+  "7d0b2ed0-359d-4ded-ae74-76a50f99077c", // Charrua · Iver 3,15% · 282
+  "2516038f-42be-499e-bac0-c5a184863f65", // Costa · Iver 3,15% · 103 carneiros
+  "2551497f-6437-43f6-82a4-5eb4335327da", // Costa · Iver 3,15% · 483
+  "462d9f33-044d-4ee4-80cd-430be7fa0f23"  // Costa · ESQUILA · 1287
 ]);
 
 function restoreMisdatedDec2026SanitaryRecords() {
