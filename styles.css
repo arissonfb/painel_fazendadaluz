@@ -8661,3 +8661,56 @@ body[data-active-view="sanitary"] .hero {
   /* acima da barra de navegação inferior do celular */
   .app-banner { bottom: calc(84px + env(safe-area-inset-bottom, 0px)); }
 }
+
+/* ─── Manejo sanitário: várias aplicações no mesmo potreiro ─────────────── */
+.san-items {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid rgba(55, 91, 67, 0.18);
+  border-radius: 14px;
+  background: rgba(217, 231, 219, 0.28);
+}
+.san-items-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+.san-items-list { display: grid; gap: 10px; }
+.san-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.7fr) minmax(0, 1.4fr) 36px;
+  gap: 10px;
+  align-items: end;
+}
+.san-item + .san-item {
+  padding-top: 10px;
+  border-top: 1px dashed rgba(55, 91, 67, 0.25);
+}
+.san-item-newproduct-wrap { grid-column: 1 / -1; }
+.san-item-remove {
+  width: 36px;
+  height: 40px;
+  border: 1px solid rgba(138, 75, 56, 0.35);
+  border-radius: 10px;
+  background: #fff;
+  color: #8a4b38;
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.san-item-remove:hover { background: rgba(138, 75, 56, 0.08); }
+.san-item-add { justify-self: start; }
+@media (max-width: 640px) {
+  .san-item { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 36px; }
+  .san-item > label:first-child { grid-column: 1 / -1; }
+  .san-item-remove-slot { display: none; }
+}
+.san-item > label { min-width: 0; }
+.san-item input,
+.san-item select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}

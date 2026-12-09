@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Yrsa:wght@500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=20261209a">
+  <link rel="stylesheet" href="./styles.css?v=20261209b">
   <link rel="manifest" href="./manifest.webmanifest">
   <meta name="theme-color" content="#233d2d">
   <meta name="mobile-web-app-capable" content="yes">
@@ -500,33 +500,45 @@
                   <input type="date" id="sanitaryDate" required>
                 </label>
                 <label>
-                  Quantidade de animais
-                  <input type="number" id="sanitaryQuantity" min="1" step="1" required>
-                </label>
-                <div class="form-span-2" id="sanitarySpeciesSwitchWrap">
-                  <span class="panel-kicker">Espécie</span>
-                  <div class="species-switch" id="sanitarySpeciesSwitch"></div>
-                </div>
-                <label>
-                  Categoria
-                  <select id="sanitaryCategory" required></select>
-                </label>
-                <label>
-                  Produto utilizado
-                  <select id="sanitaryProduct" required></select>
-                </label>
-                <label id="newProductWrap" hidden>
-                  Descreva o produto
-                  <input type="text" id="newProductName" maxlength="80" placeholder="Ex.: Vacina aftosa, Ivermectina 1%, Carrapaticida">
-                </label>
-                <label>
-                  Potreiros
+                  Potreiro
                   <select id="sanitaryPotrero" required></select>
                 </label>
                 <label id="newPotreroWrap" hidden>
                   Novo potreiro
                   <input type="text" id="newPotreroName" maxlength="80" placeholder="Ex.: Campo 3, Costa, Cerrillada">
                 </label>
+                <div class="form-span-2" id="sanitarySpeciesSwitchWrap">
+                  <span class="panel-kicker">Espécie</span>
+                  <div class="species-switch" id="sanitarySpeciesSwitch"></div>
+                </div>
+                <div class="form-span-2 san-items">
+                  <div class="san-items-head">
+                    <span class="panel-kicker">Aplicações neste potreiro</span>
+                    <span class="field-note" id="sanitaryItemsCount"></span>
+                  </div>
+                  <div class="san-items-list" id="sanitaryItemsList">
+                    <div class="san-item">
+                      <label>
+                        Categoria
+                        <select id="sanitaryCategory" class="san-item-category" required></select>
+                      </label>
+                      <label>
+                        Quantidade
+                        <input type="number" id="sanitaryQuantity" class="san-item-qty" min="1" step="1" inputmode="numeric" required>
+                      </label>
+                      <label>
+                        Produto
+                        <select id="sanitaryProduct" class="san-item-product" required></select>
+                      </label>
+                      <span class="san-item-remove-slot"></span>
+                      <label id="newProductWrap" class="san-item-newproduct-wrap" hidden>
+                        Descreva o produto
+                        <input type="text" id="newProductName" class="san-item-newproduct" maxlength="80" placeholder="Ex.: Vacina aftosa, Ivermectina 1%, Carrapaticida">
+                      </label>
+                    </div>
+                  </div>
+                  <button type="button" class="ghost-btn san-item-add" id="sanitaryAddItem">+ Adicionar categoria / produto</button>
+                </div>
                 <label class="form-span-2">
                   Observações
                   <input type="text" id="sanitaryNotes" maxlength="160" placeholder="Ex.: lote revisado após manejo">
@@ -1976,8 +1988,8 @@
   <script src="./assets/chart.umd.min.js"></script>
   <script src="./assets/jspdf.umd.min.js"></script>
   <script src="./assets/jspdf.autotable.min.js"></script>
-  <script src="./app.js?v=20261209b"></script>
+  <script src="./app.js?v=20261209c"></script>
   <script src="./minuano-ai.js?v=20260926d"></script>
-  <script src="./minuano-app.js?v=20260926d"></script>
+  <script src="./minuano-app.js?v=20261209a"></script>
 </body>
 </html>

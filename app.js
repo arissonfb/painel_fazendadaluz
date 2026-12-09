@@ -4023,6 +4023,7 @@ function bindEvents() {
   elements.sanitaryProduct.addEventListener("change", () => {
     updateSanitaryProductMode();
   });
+  bindSanitaryItemEvents();
 
   elements.sanitaryFarm?.addEventListener("change", () => {
     if (!elements.sanitaryFarm.value || !state.data.farms[elements.sanitaryFarm.value]) {
@@ -9810,6 +9811,8 @@ function resetSanitaryForm() {
     elements.sanitaryDialogTitle.textContent = "Registro Sanitário";
   }
   elements.sanitarySubmitButton.textContent = "Salvar registro sanitário";
+  setSanitaryMultiMode(true);
+  removeSanitaryExtraRows();
   syncSanitaryFormOptions();
   updateSanitaryProductMode();
   updateSanitaryPotreroMode();
@@ -9882,6 +9885,7 @@ function openSanitaryEditor(recordId) {
 
   state.activeView = "sanitary";
   renderActiveView();
+  setSanitaryMultiMode(false);
   syncSanitaryFormOptions();
   ensureSanitaryCategoryOption(record.categoryId, record.categoryName);
   ensureSelectOption(elements.sanitaryProduct, record.product, record.product);
@@ -10378,6 +10382,7 @@ function syncSanitaryFormOptions() {
   }
   updateSanitaryProductMode();
   updateSanitaryPotreroMode();
+  refreshSanitaryExtraRows(farm);
 }
 
 function getSanitaryCategoryOptions(farm, species = DEFAULT_SPECIES) {
@@ -11026,6 +11031,165 @@ function handleMonthlyDataSubmit(event) {
   render();
 }
 
+// ─── Manejo sanitário: várias aplicações (categoria + quantidade + produto) no mesmo potreiro ──
+
+function getSanitaryItemRows() {
+  return [...document.querySelectorAll("#sanitaryItemsList .san-item")];
+}
+
+function buildSanitaryCategoryOptions(farm, selected) {
+  return getSanitaryCategoryOptions(farm, runtime.sanitarySpecies).map((category) => `
+    <option value="${escapeHtml(category.id)}" ${category.id === selected ? "selected" : ""}>${escapeHtml(category.name)}</option>
+  `).join("");
+}
+
+function buildSanitaryProductOptions(farm, selected) {
+  return [
+    ...farm.sanitaryProducts.map((product) => `
+      <option value="${escapeHtml(product)}" ${product === selected ? "selected" : ""}>${escapeHtml(product)}</option>
+    `),
+    `<option value="__new__" ${selected === "__new__" ? "selected" : ""}>Outros</option>`
+  ].join("");
+}
+
+// Repopula as linhas extras (fazenda ou espécie mudou) preservando o que já foi escolhido.
+function refreshSanitaryExtraRows(farm) {
+  getSanitaryItemRows().slice(1).forEach((row) => {
+    const categorySelect = row.querySelector(".san-item-category");
+    const productSelect = row.querySelector(".san-item-product");
+    const category = categorySelect.value;
+    const product = productSelect.value;
+    categorySelect.innerHTML = buildSanitaryCategoryOptions(farm, category);
+    productSelect.innerHTML = buildSanitaryProductOptions(farm, product);
+    if (!productSelect.value && farm.sanitaryProducts.length) productSelect.value = farm.sanitaryProducts[0];
+    updateSanitaryRowProductMode(row);
+  });
+  updateSanitaryItemsCount();
+}
+
+function updateSanitaryRowProductMode(row) {
+  const isNew = row.querySelector(".san-item-product")?.value === "__new__";
+  const wrap = row.querySelector(".san-item-newproduct-wrap");
+  const input = row.querySelector(".san-item-newproduct");
+  if (wrap) wrap.hidden = !isNew;
+  if (input) {
+    input.required = isNew;
+    if (!isNew) input.value = "";
+  }
+}
+
+function updateSanitaryItemsCount() {
+  const counter = document.getElementById("sanitaryItemsCount");
+  if (!counter) return;
+  const rows = getSanitaryItemRows();
+  const total = rows.reduce((sum, row) => sum + (Number(row.querySelector(".san-item-qty")?.value) || 0), 0);
+  counter.textContent = rows.length > 1
+    ? `${rows.length} aplicações · ${formatInteger(total)} animais`
+    : "";
+}
+
+function addSanitaryItemRow() {
+  const farm = getSanitaryDialogFarm();
+  const list = document.getElementById("sanitaryItemsList");
+  if (!farm || !list) return;
+  const rows = getSanitaryItemRows();
+  const last = rows[rows.length - 1];
+
+  const row = document.createElement("div");
+  row.className = "san-item";
+  row.innerHTML = `
+    <label>
+      Categoria
+      <select class="san-item-category" required></select>
+    </label>
+    <label>
+      Quantidade
+      <input type="number" class="san-item-qty" min="1" step="1" inputmode="numeric" required>
+    </label>
+    <label>
+      Produto
+      <select class="san-item-product" required></select>
+    </label>
+    <button type="button" class="san-item-remove" title="Remover esta linha" aria-label="Remover esta linha">×</button>
+    <label class="san-item-newproduct-wrap" hidden>
+      Descreva o produto
+      <input type="text" class="san-item-newproduct" maxlength="80" placeholder="Ex.: Vacina aftosa, Ivermectina 1%, Carrapaticida">
+    </label>`;
+  list.appendChild(row);
+
+  // Agilidade: mesmo produto da linha anterior e a próxima categoria ainda não usada.
+  const categorySelect = row.querySelector(".san-item-category");
+  const productSelect = row.querySelector(".san-item-product");
+  const lastProduct = last?.querySelector(".san-item-product")?.value || "";
+  categorySelect.innerHTML = buildSanitaryCategoryOptions(farm, "");
+  productSelect.innerHTML = buildSanitaryProductOptions(farm, lastProduct);
+  if (!productSelect.value && farm.sanitaryProducts.length) productSelect.value = farm.sanitaryProducts[0];
+  const used = new Set(rows.map((r) => r.querySelector(".san-item-category")?.value));
+  const nextCategory = [...categorySelect.options].find((option) => !used.has(option.value));
+  if (nextCategory) categorySelect.value = nextCategory.value;
+  updateSanitaryRowProductMode(row);
+  if (lastProduct === "__new__") {
+    row.querySelector(".san-item-newproduct").value = last.querySelector(".san-item-newproduct")?.value || "";
+  }
+  updateSanitaryItemsCount();
+  row.querySelector(".san-item-qty").focus();
+}
+
+function removeSanitaryExtraRows() {
+  getSanitaryItemRows().slice(1).forEach((row) => row.remove());
+  updateSanitaryItemsCount();
+}
+
+function setSanitaryMultiMode(enabled) {
+  const addButton = document.getElementById("sanitaryAddItem");
+  if (addButton) addButton.hidden = !enabled;
+  if (!enabled) removeSanitaryExtraRows();
+}
+
+function bindSanitaryItemEvents() {
+  const list = document.getElementById("sanitaryItemsList");
+  document.getElementById("sanitaryAddItem")?.addEventListener("click", addSanitaryItemRow);
+  if (!list) return;
+  list.addEventListener("change", (event) => {
+    const row = event.target.closest(".san-item");
+    if (row && event.target.classList.contains("san-item-product")) updateSanitaryRowProductMode(row);
+  });
+  list.addEventListener("input", (event) => {
+    if (event.target.classList.contains("san-item-qty")) updateSanitaryItemsCount();
+  });
+  list.addEventListener("click", (event) => {
+    const button = event.target.closest(".san-item-remove");
+    if (!button) return;
+    button.closest(".san-item")?.remove();
+    updateSanitaryItemsCount();
+  });
+}
+
+// Lê as linhas do formulário. Retorna { items } ou { error }.
+function readSanitaryItems(rows) {
+  const items = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    const categorySelect = row.querySelector(".san-item-category");
+    const productSelect = row.querySelector(".san-item-product");
+    const quantity = Number(row.querySelector(".san-item-qty")?.value);
+    const isNewProduct = productSelect?.value === "__new__";
+    const product = isNewProduct ? (row.querySelector(".san-item-newproduct")?.value || "").trim() : productSelect?.value;
+    const label = rows.length > 1 ? `Linha ${index + 1}: ` : "";
+    if (!categorySelect?.value) return { error: `${label}escolha a categoria.` };
+    if (!Number.isInteger(quantity) || quantity < 1) return { error: `${label}informe a quantidade de animais.` };
+    if (!product) return { error: `${label}informe o produto.` };
+    items.push({
+      categoryId: categorySelect.value,
+      categoryName: categorySelect.selectedOptions[0]?.textContent.trim() || "Categoria",
+      quantity,
+      product,
+      isNewProduct
+    });
+  }
+  return { items };
+}
+
 function handleSanitarySubmit(event) {
   event.preventDefault();
   const farm = getSanitaryDialogFarm();
@@ -11035,26 +11199,27 @@ function handleSanitarySubmit(event) {
   }
 
   const editingId = elements.sanitaryEditingId.value;
+  const isEditingSanitary = Boolean(editingId);
   const date = elements.sanitaryDate.value;
-  const quantity = Number(elements.sanitaryQuantity.value);
-  const categoryId = elements.sanitaryCategory.value;
-  const categoryLabel = elements.sanitaryCategory.selectedOptions[0]?.textContent || "Categoria";
-  const selectedProduct = elements.sanitaryProduct.value;
-  const newProductName = elements.newProductName.value.trim();
-  const product = selectedProduct === "__new__" ?newProductName : selectedProduct;
   const selectedPotrero = elements.sanitaryPotrero.value;
   const newPotreroName = elements.newPotreroName.value.trim();
-  const potreiro = selectedPotrero === "__new__" ?newPotreroName : selectedPotrero;
+  const potreiro = selectedPotrero === "__new__" ? newPotreroName : selectedPotrero;
   const notes = elements.sanitaryNotes.value.trim();
-  const isEditingSanitary = Boolean(editingId);
 
-  if (!date || !categoryId || !Number.isFinite(quantity) || quantity < 1 || !product || !potreiro) {
+  if (!date || !potreiro) return;
+
+  const rows = isEditingSanitary ? getSanitaryItemRows().slice(0, 1) : getSanitaryItemRows();
+  const { items, error } = readSanitaryItems(rows);
+  if (error) {
+    alert(error);
     return;
   }
 
-  if (selectedProduct === "__new__" && !farm.sanitaryProducts.includes(product)) {
-    farm.sanitaryProducts.push(product);
-  }
+  items.forEach((item) => {
+    if (item.isNewProduct && !farm.sanitaryProducts.includes(item.product)) {
+      farm.sanitaryProducts.push(item.product);
+    }
+  });
   if (selectedPotrero === "__new__" && !getPotreroEntries(farm).some((item) => normalizeText(item.name) === normalizeText(potreiro))) {
     farm.potreiros.push({
       id: createPotreroId(potreiro),
@@ -11063,19 +11228,22 @@ function handleSanitarySubmit(event) {
     });
   }
 
-  const recordPayload = {
+  const now = new Date().toISOString();
+  const buildPayload = (item) => ({
     date,
     farmId: farm.id,
-    quantity,
-    categoryId,
-    categoryName: categoryLabel,
-    product,
+    quantity: item.quantity,
+    categoryId: item.categoryId,
+    categoryName: item.categoryName,
+    product: item.product,
     potreiro,
     notes,
-    updatedAt: new Date().toISOString()
-  };
+    updatedAt: now
+  });
 
-  if (editingId) {
+  const saved = [];
+  if (isEditingSanitary) {
+    const recordPayload = buildPayload(items[0]);
     const ownerFarm = getAllFarms().find((item) => item.sanitaryRecords.some((record) => record.id === editingId || record.sourceId === editingId));
     const existingRecord = ownerFarm?.sanitaryRecords.find((item) => item.id === editingId || item.sourceId === editingId);
     if (existingRecord && ownerFarm?.id === farm.id) {
@@ -11087,24 +11255,30 @@ function handleSanitarySubmit(event) {
         ...recordPayload
       });
     }
+    const record = farm.sanitaryRecords.find((item) => item.id === editingId || item.sourceId === editingId);
+    if (record) saved.push(record);
   } else {
-    farm.sanitaryRecords.push({
-      id: createMovementId(),
-      code: generateSanitaryCode(farm),
-      farmId: farm.id,
-      createdAt: new Date().toISOString(),
-      ...recordPayload
+    items.forEach((item) => {
+      const record = {
+        id: createMovementId(),
+        code: generateSanitaryCode(farm),
+        farmId: farm.id,
+        createdAt: now,
+        ...buildPayload(item)
+      };
+      farm.sanitaryRecords.push(record);
+      saved.push(record);
     });
   }
 
-  const savedSanitaryRecord = editingId
-    ?farm.sanitaryRecords.find((item) => item.id === editingId || item.sourceId === editingId)
-    : farm.sanitaryRecords[farm.sanitaryRecords.length - 1];
   state.data.selectedFarmId = farm.id;
-  logAuditEvent(isEditingSanitary ?"Edição" : "Adição", "sanitário", `${product} em ${potreiro}`, {
-    farmId: farm.id,
-    farmName: farm.name,
-    recordCode: savedSanitaryRecord?.code || ""
+  // Um evento de auditoria por registro ("Produto em Potreiro") — formato usado pelo relatório de recuperação.
+  saved.forEach((record) => {
+    logAuditEvent(isEditingSanitary ? "Edição" : "Adição", "sanitário", `${record.product} em ${potreiro}`, {
+      farmId: farm.id,
+      farmName: farm.name,
+      recordCode: record.code || ""
+    });
   });
   saveData();
   populateYearFilter();

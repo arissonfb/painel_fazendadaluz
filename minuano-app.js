@@ -560,8 +560,13 @@
   }
 
   function openMovement(farm, cat, potr, date, r) {
-    const type = MOV_LABEL[r.movimiento] ? r.movimiento : null;
+    let type = MOV_LABEL[r.movimiento] ? r.movimiento : null;
     if (!type) return alert(L("Tipo de movimentação não reconhecido.", "Tipo de movimiento no reconocido."));
+    /* transferência com outra fazenda de destino = transferência entre fazendas (lançamentos ligados) */
+    const destFarm = type === "transferencia" && r.destino
+      ? match(G.farms().filter((f) => f.id !== farm.id), r.destino, (f) => f.name)
+      : null;
+    if (destFarm && typeof FARM_TRANSFER_TYPE !== "undefined") type = FARM_TRANSFER_TYPE;
     openMovementDialog(type);
     syncMovementFarmOptions(farm.id);
     if (cat && cat.species && typeof runtime !== "undefined") {
@@ -578,10 +583,10 @@
     if (r.comprador && elements.movSaleBuyer) elements.movSaleBuyer.value = r.comprador;
     if (r.notas && elements.movementNotes) elements.movementNotes.value = r.notas;
     if (type === "ajuste" && elements.adjustDirection) elements.adjustDirection.value = r.direccion === "restar" ? "subtract" : "add";
-    if (type === "transferencia" && r.destino) {
-      const dest = match(G.farms().filter((f) => f.id !== farm.id), r.destino, (f) => f.name);
-      const destSel = elements.movementDestFarm || $("movementDestFarm") || $("movDestFarm");
-      if (dest && destSel) setSelect(destSel, dest.id);
+    if (destFarm && elements.movementDestFarm) {
+      if (typeof syncFarmTransferFields === "function") syncFarmTransferFields();
+      setSelect(elements.movementDestFarm, destFarm.id);
+      if (typeof syncFarmTransferDestOptions === "function") syncFarmTransferDestOptions();
     }
     if (typeof updateMovementCategoryTotal === "function") updateMovementCategoryTotal();
   }
