@@ -1,5 +1,10 @@
 ﻿const STORAGE_KEY = "painelPecuario.v2";
 const API_URL = "https://painel-pecuario-api.onrender.com";
+// Sincronização: alterações locais ainda não enviadas + versão da nuvem que serviu de base para elas.
+const SYNC_META_KEY = "painelPecuario.syncMeta";
+const SYNC_BASE_KEY = "painelPecuario.syncBase";
+const CLOUD_PUSH_TIMEOUT_MS = 90000;
+const CLOUD_RETRY_DELAY_MS = 30000;
 const MOBILE_APP_CONFIG = {
   androidDownloadUrl: "https://expo.dev/artifacts/eas/61BbDC7B4J9BtBTEEW9B7Y.apk",
   iosDownloadUrl: "",
@@ -876,6 +881,9 @@ const runtime = {
   cloudRevision: 0,
   cloudConflict: false,
   cloudPushTimer: null,
+  cloudDirty: false,       // há alterações locais ainda não confirmadas pelo servidor
+  cloudBase: null,         // JSON do último estado da nuvem conhecido (base do merge de 3 vias)
+  localChangeSeq: 0,       // incrementa a cada saveData — detecta alterações durante um envio
   apiNoticeMessage: "",
   apiNoticeLevel: "info",
   editingMovement: null,  // { farmId, movementId } when editing an existing movement
@@ -1378,25 +1386,34 @@ if (elements.salesSummary) {
 
 boot();
 
-function fixSanitaryDates2026Dec() {
-  let changed = 0;
+// Recuperação (09/12/2026): uma migração antiga ("fixSanitaryDates2026Dec", de maio/2026)
+// trocava toda data de dez/2026 por dez/2025 a cada abertura do painel. Ela foi removida.
+// Os códigos SAN-* são renumerados por data, então não servem para identificar os registros
+// afetados: a lista abaixo traz os IDs confirmados pelo relatório de recuperação
+// (cruzamento da auditoria de dez/2026 com os backups antigos). É idempotente.
+const SANITARY_DATE_RECOVERY_IDS = new Set([
+  // preencher com os IDs confirmados no relatório de recuperação
+]);
+
+function restoreMisdatedDec2026SanitaryRecords() {
+  if (!SANITARY_DATE_RECOVERY_IDS.size) return [];
+  const restored = [];
   Object.values(state.data.farms || {}).forEach((farm) => {
     (farm.sanitaryRecords || []).forEach((record) => {
-      if (typeof record.date === "string" && record.date.startsWith("2026-12")) {
-        record.date = record.date.replace("2026-12", "2025-12");
-        changed++;
-      }
+      if (!SANITARY_DATE_RECOVERY_IDS.has(record.id)) return;
+      if (typeof record.date !== "string" || !record.date.startsWith("2025-12")) return;
+      record.date = record.date.replace("2025-12", "2026-12");
+      restored.push(`${farm.name || farm.id}: ${record.product || ""} (${record.date})`);
     });
   });
-  if (changed > 0) {
-    console.log(`[migração] ${changed} registro(s) sanitário(s) corrigido(s): dez/2026 → dez/2025`);
+  if (restored.length) {
+    console.log(`[recuperação] ${restored.length} manejo(s) sanitário(s) devolvido(s) para dez/2026`);
   }
-  return changed;
+  return restored;
 }
 
 function boot() {
   try {
-    if (fixSanitaryDates2026Dec() > 0) saveData({ skipCloud: false });
     bindEvents();
     setAuthLoginMode(runtime.authLoginMode);
     renderAuthState();
@@ -1411,6 +1428,22 @@ function boot() {
     showStartupError(error);
   }
   startAutoSync();
+  // Internet voltou: envia na hora o que ficou pendente (sem esperar o próximo ciclo).
+  window.addEventListener("online", () => {
+    if (runtime.cloudDirty && runtime.cloudToken) {
+      if (runtime.cloudPushTimer) {
+        window.clearTimeout(runtime.cloudPushTimer);
+        runtime.cloudPushTimer = null;
+      }
+      void cloudPush();
+    }
+  });
+  window.addEventListener("beforeunload", (event) => {
+    if (runtime.cloudDirty && runtime.cloudToken) {
+      event.preventDefault();
+      event.returnValue = "Há alterações ainda não enviadas para a nuvem.";
+    }
+  });
 }
 
 function startAutoSync() {
@@ -1422,6 +1455,8 @@ function startAutoSync() {
       const serverRevision = Number(res?.revision || 0);
       if (serverRevision > runtime.cloudRevision) {
         cloudPull();
+      } else if (runtime.cloudDirty && !runtime.cloudPushTimer) {
+        cloudPush();
       }
     } catch {
       // silent — next tick will retry
@@ -1479,7 +1514,225 @@ function saveData(options = {}) {
     }
   }
   if (!options.skipCloud) {
+    runtime.localChangeSeq += 1;
+    // Só marca como pendente quando existe uma base da nuvem para mesclar depois.
+    // Sem base (ex.: antes do primeiro login), a nuvem continua sendo a fonte da verdade.
+    if (isAuthenticated() && runtime.cloudBase) {
+      setCloudDirty(true);
+    }
     scheduleCloudPush();
+  }
+}
+
+// ─── Estado de sincronização persistido ───────────────────────────────────────
+// Guarda no navegador se há alterações não enviadas e a base da nuvem, para que
+// recarregar a página ou perder a conexão não descarte o que foi registrado.
+
+function readSyncMeta() {
+  try {
+    const meta = JSON.parse(window.localStorage.getItem(SYNC_META_KEY) || "null");
+    return meta && typeof meta === "object" ? meta : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSyncMeta() {
+  try {
+    window.localStorage.setItem(SYNC_META_KEY, JSON.stringify({
+      pending: Boolean(runtime.cloudDirty),
+      baseRevision: Number(runtime.cloudRevision || 0),
+      updatedAt: new Date().toISOString()
+    }));
+  } catch {
+    // sem espaço — o estado continua em memória
+  }
+}
+
+function setCloudDirty(value) {
+  runtime.cloudDirty = Boolean(value);
+  writeSyncMeta();
+}
+
+function setCloudBase(baseJson, revision) {
+  runtime.cloudBase = baseJson || null;
+  if (Number.isFinite(revision)) runtime.cloudRevision = revision;
+  try {
+    if (baseJson) window.localStorage.setItem(SYNC_BASE_KEY, baseJson);
+    else window.localStorage.removeItem(SYNC_BASE_KEY);
+  } catch {
+    // Sem espaço para a cópia da base: as alterações pendentes ainda são mescladas
+    // nesta sessão, mas não sobrevivem a um recarregamento da página.
+    try { window.localStorage.removeItem(SYNC_BASE_KEY); } catch { /* ignore */ }
+  }
+  writeSyncMeta();
+}
+
+// Após o login: se ficou algo pendente de uma sessão anterior, retoma de onde parou.
+function restorePendingSyncState() {
+  const meta = readSyncMeta();
+  let base = null;
+  try { base = window.localStorage.getItem(SYNC_BASE_KEY); } catch { base = null; }
+  // A base é carregada mesmo sem pendências: assim o que for lançado em modo
+  // offline fica marcado como pendente e é enviado (com merge) ao reconectar.
+  runtime.cloudBase = base || null;
+  runtime.cloudRevision = base ? Number(meta?.baseRevision || 0) : 0;
+  runtime.cloudDirty = Boolean(meta?.pending && base);
+  return runtime.cloudDirty;
+}
+
+function applySanitaryDateRecovery() {
+  const restored = restoreMisdatedDec2026SanitaryRecords();
+  if (!restored.length) return false;
+  logAuditEvent("Correção", "sanitário", `Datas recuperadas (dez/2025 → dez/2026) de ${restored.length} manejo(s): ${restored.join("; ")}`);
+  saveData();
+  return true;
+}
+
+function buildCloudPayload(data) {
+  const payload = JSON.parse(JSON.stringify(data));
+  payload.auth = {
+    ...payload.auth,
+    sessionUserId: "",
+    users: (payload.auth?.users || []).map((user) => ({ id: user.id, login: user.login, role: user.role }))
+  };
+  delete payload.selectedFarmId;
+  return payload;
+}
+
+// Normaliza o payload vindo do servidor do mesmo jeito que o cloudPull faz,
+// para que base, local e servidor sejam comparáveis.
+function shapeServerPayload(serverPayload) {
+  const shaped = ensureDataShape(JSON.parse(JSON.stringify(serverPayload)), { preserveSnapshot: true });
+  return buildCloudPayload(shaped);
+}
+
+// ─── Merge de 3 vias ──────────────────────────────────────────────────────────
+// base   = estado da nuvem quando esta sessão começou a editar
+// local  = estado atual deste navegador
+// server = estado atual da nuvem (alterado por outra sessão)
+// Regras: o que só um lado mudou é aceito; registros (listas com id) são unidos
+// respeitando exclusões dos dois lados; quantidades numéricas somam as variações
+// (server + local − base), para o estoque não perder movimentações de ninguém.
+
+function syncSame(a, b) {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function isPlainSyncObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isIdList(value) {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => isPlainSyncObject(item) && item.id !== undefined && item.id !== null && item.id !== "");
+}
+
+function mergeSyncValue(base, local, server, key = "") {
+  if (syncSame(local, server)) return local;
+  if (syncSame(local, base)) return server;
+  if (syncSame(server, base)) return local;
+
+  // Os dois lados mudaram o mesmo valor.
+  if (Array.isArray(local) && Array.isArray(server)) {
+    const listBase = Array.isArray(base) ? base : [];
+    if ((isIdList(local) || !local.length) && (isIdList(server) || !server.length) && (isIdList(listBase) || !listBase.length)) {
+      return mergeSyncIdList(listBase, local, server);
+    }
+    return local;
+  }
+  if (isPlainSyncObject(local) && isPlainSyncObject(server)) {
+    const objBase = isPlainSyncObject(base) ? base : {};
+    const result = {};
+    const keys = new Set([...Object.keys(server), ...Object.keys(local)]);
+    keys.forEach((k) => {
+      const inLocal = Object.prototype.hasOwnProperty.call(local, k);
+      const inServer = Object.prototype.hasOwnProperty.call(server, k);
+      const inBase = Object.prototype.hasOwnProperty.call(objBase, k);
+      if (!inLocal && inBase && syncSame(server[k], objBase[k])) return; // removido localmente
+      if (!inServer && inBase && syncSame(local[k], objBase[k])) return; // removido no servidor
+      const merged = mergeSyncValue(objBase[k], local[k], server[k], k);
+      if (merged !== undefined) result[k] = merged;
+    });
+    return result;
+  }
+  if (typeof local === "number" && typeof server === "number") {
+    if (/sequence|version/i.test(key)) return Math.max(local, server);
+    if (typeof base === "number") return server + (local - base);
+    return local;
+  }
+  if (local === undefined) return server;
+  return local;
+}
+
+function mergeSyncIdList(base, local, server) {
+  const baseMap = new Map(base.map((item) => [String(item.id), item]));
+  const localMap = new Map(local.map((item) => [String(item.id), item]));
+  const serverMap = new Map(server.map((item) => [String(item.id), item]));
+  const order = [];
+  const seen = new Set();
+  // Mantém a ordem local (é a que o usuário está vendo), depois os novos do servidor.
+  [...local, ...server].forEach((item) => {
+    const id = String(item.id);
+    if (!seen.has(id)) { seen.add(id); order.push(id); }
+  });
+  const result = [];
+  order.forEach((id) => {
+    const b = baseMap.get(id);
+    const l = localMap.get(id);
+    const s = serverMap.get(id);
+    if (l === undefined) {
+      // Excluído aqui: só descarta se o servidor não editou o registro depois.
+      if (b !== undefined && syncSame(s, b)) return;
+      if (b !== undefined) { result.push(s); return; }
+      result.push(s);
+      return;
+    }
+    if (s === undefined) {
+      // Excluído no servidor: só descarta se esta sessão não editou o registro.
+      if (b !== undefined && syncSame(l, b)) return;
+      result.push(l);
+      return;
+    }
+    if (b === undefined && !syncSame(l, s)) {
+      // Mesmo id criado nos dois lados (raro): vale o mais recente.
+      const lt = Date.parse(l.updatedAt || l.timestamp || "") || 0;
+      const st = Date.parse(s.updatedAt || s.timestamp || "") || 0;
+      result.push(st > lt ? s : l);
+      return;
+    }
+    result.push(mergeSyncValue(b, l, s));
+  });
+  return result;
+}
+
+function threeWayMergeData(base, local, server) {
+  const merged = mergeSyncValue(base || {}, local, server);
+  if (Array.isArray(merged?.auth?.auditLog)) {
+    merged.auth.auditLog.sort((a, b) => String(b.timestamp || "").localeCompare(String(a.timestamp || "")));
+    if (merged.auth.auditLog.length > 2000) merged.auth.auditLog = merged.auth.auditLog.slice(0, 2000);
+  }
+  return merged;
+}
+
+// Aplica um payload vindo da nuvem (ou mesclado) ao estado do painel,
+// preservando a sessão, a fazenda selecionada e a lista de usuários.
+function applyCloudPayloadToState(payload) {
+  const currentSessionUserId = state.data.auth.sessionUserId;
+  const currentFarmId = state.data.selectedFarmId;
+  const currentUsers = Array.isArray(state.data.auth.users) ? [...state.data.auth.users] : [];
+  const next = ensureDataShape(JSON.parse(JSON.stringify(payload)), { preserveSnapshot: true });
+  next.selectedFarmId = currentFarmId || TOTAL_FARM_ID;
+  next.auth.sessionUserId = currentSessionUserId;
+  next.auth.users = currentUsers;
+  state.data = next;
+  if (runtime.storageEnabled) {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state.data));
+    } catch (error) {
+      console.warn("Não foi possível salvar localmente.", error);
+    }
   }
 }
 
@@ -1992,99 +2245,122 @@ async function intermediateCloudPullUnused() {
   }
 }
 
+function scheduleCloudRetry() {
+  if (!runtime.cloudDirty || !runtime.cloudToken || runtime.cloudPushTimer) return;
+  runtime.cloudPushTimer = window.setTimeout(() => {
+    runtime.cloudPushTimer = null;
+    void cloudPush();
+  }, CLOUD_RETRY_DELAY_MS);
+}
+
 async function cloudPush() {
-  if (!runtime.cloudEnabled || runtime.cloudSyncing || !runtime.cloudToken) return;
+  if (!runtime.cloudEnabled || !runtime.cloudToken) return;
   if (runtime.cloudPushTimer) {
     window.clearTimeout(runtime.cloudPushTimer);
     runtime.cloudPushTimer = null;
   }
+  if (runtime.cloudSyncing) {
+    // Outra sincronização em andamento: tenta de novo em seguida, nunca descarta o envio.
+    runtime.cloudPushTimer = window.setTimeout(() => {
+      runtime.cloudPushTimer = null;
+      void cloudPush();
+    }, 1500);
+    return;
+  }
   runtime.cloudSyncing = true;
   renderSyncStatus();
   try {
-    const pushPayload = JSON.parse(JSON.stringify(state.data));
-    pushPayload.auth = {
-      ...pushPayload.auth,
-      sessionUserId: "",
-      users: (pushPayload.auth.users || []).map((user) => ({
-        id: user.id,
-        login: user.login,
-        role: user.role
-      }))
-    };
-    const response = await apiRequest("/api/data", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ payload: pushPayload, baseRevision: runtime.cloudRevision })
-    });
-    runtime.cloudRevision = Number(response?.revision || runtime.cloudRevision || 0);
-    runtime.cloudConflict = false;
-    setApiNotice("");
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const seqAtStart = runtime.localChangeSeq;
+      const pushPayload = buildCloudPayload(state.data);
+      const pushJson = JSON.stringify(pushPayload);
+      try {
+        const response = await apiRequest("/api/data", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ payload: pushPayload, baseRevision: runtime.cloudRevision })
+        }, CLOUD_PUSH_TIMEOUT_MS);
+        const newRevision = Number(response?.revision ?? runtime.cloudRevision ?? 0);
+        setCloudBase(pushJson, newRevision);
+        runtime.cloudConflict = false;
+        // Só limpa o pendente se nada mudou enquanto o envio estava em andamento.
+        setCloudDirty(runtime.localChangeSeq !== seqAtStart);
+        setApiNotice("");
+        if (runtime.cloudDirty) scheduleCloudPush();
+        return;
+      } catch (error) {
+        if (error.status !== 409 || !error.payload?.payload) throw error;
+        // Outra sessão gravou antes: mescla (base × local × servidor) e tenta de novo.
+        const serverShaped = shapeServerPayload(error.payload.payload);
+        const base = runtime.cloudBase ? JSON.parse(runtime.cloudBase) : null;
+        const merged = base
+          ? threeWayMergeData(base, buildCloudPayload(state.data), serverShaped)
+          : serverShaped;
+        applyCloudPayloadToState(merged);
+        setCloudBase(JSON.stringify(serverShaped), Number(error.payload.serverRevision || 0));
+        if (!base) {
+          setCloudDirty(false);
+          if (isAuthenticated()) render();
+          return;
+        }
+        setCloudDirty(true);
+        if (isAuthenticated()) render();
+      }
+    }
+    throw new Error("Conflito persistente ao sincronizar.");
   } catch (error) {
     if (error.status === 401) {
       runtime.cloudToken = null;
-      setApiNotice("Sua sessao na nuvem expirou. Entre novamente para voltar a sincronizar.", "warn");
-    } else if (error.status === 409) {
-      // Conflito de revisão: usa endpoint de merge atômico para não perder nenhum dado.
-      // O merge adiciona apenas registros novos (por ID) sem sobrescrever os existentes.
-      try {
-        const mergePush = JSON.parse(JSON.stringify(state.data));
-        mergePush.auth = {
-          ...mergePush.auth,
-          sessionUserId: "",
-          users: (mergePush.auth.users || []).map((u) => ({ id: u.id, login: u.login, role: u.role }))
-        };
-        const mergeResp = await apiRequest("/api/data/merge", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ payload: mergePush })
-        });
-        runtime.cloudRevision = Number(mergeResp?.revision || runtime.cloudRevision || 0);
-        runtime.cloudConflict = false;
-        setApiNotice("Dados sincronizados com mesclagem automatica.", "info");
-        // Pull fresh state to get merged result
-        await cloudPull();
-      } catch (mergeError) {
-        runtime.cloudConflict = true;
-        setApiNotice("Conflito detectado. Recarregue os dados antes de continuar.", "warn");
-      }
+      setApiNotice("Sua sessao na nuvem expirou. Suas alteracoes estao guardadas neste navegador e serao enviadas quando voce entrar novamente.", "warn");
+    } else if (error.isTimeout) {
+      setApiNotice("O envio para a nuvem demorou demais. Suas alteracoes estao guardadas neste navegador e serao reenviadas automaticamente.", "warn");
     } else {
-      setApiNotice("Nao foi possivel sincronizar agora. O trabalho continua salvo localmente neste navegador.", "error");
+      setApiNotice("Nao foi possivel sincronizar agora. Suas alteracoes estao guardadas neste navegador e serao reenviadas automaticamente.", "error");
     }
   } finally {
     runtime.cloudSyncing = false;
     renderSyncStatus();
+    scheduleCloudRetry();
   }
 }
 
 async function cloudPull() {
   if (!runtime.cloudEnabled || !runtime.cloudToken) return;
+  if (runtime.cloudDirty && runtime.cloudBase) {
+    // Há alterações locais não enviadas: nunca sobrescrever — envia (com merge) primeiro.
+    await cloudPush();
+    return;
+  }
+  if (runtime.cloudSyncing) return;
   try {
     runtime.cloudSyncing = true;
     renderSyncStatus();
-    const response = await apiRequest("/api/data");
-    runtime.cloudRevision = Number(response?.revision || 0);
+    const response = await apiRequest("/api/data", {}, CLOUD_PUSH_TIMEOUT_MS);
+    const revision = Number(response?.revision || 0);
     runtime.cloudConflict = false;
     setApiNotice("");
-    if (!response?.payload) return;
-    const currentSessionUserId = state.data.auth.sessionUserId;
-    const currentFarmId = state.data.selectedFarmId;
-    const currentUsers = Array.isArray(state.data.auth.users) ?[...state.data.auth.users] : [];
-    const merged = ensureDataShape(response.payload, { preserveSnapshot: true });
-    merged.selectedFarmId = currentFarmId || TOTAL_FARM_ID;
-    merged.auth.sessionUserId = currentSessionUserId;
-    merged.auth.users = currentUsers;
+    if (!response?.payload) {
+      runtime.cloudRevision = revision;
+      return;
+    }
+    if (runtime.cloudDirty && runtime.cloudBase) {
+      // O usuário salvou algo enquanto o download acontecia: não sobrescreve.
+      return;
+    }
+    const serverShaped = shapeServerPayload(response.payload);
+    setCloudBase(JSON.stringify(serverShaped), revision);
     const localJson = JSON.stringify(state.data.farms);
-    const cloudJson = JSON.stringify(merged.farms);
-    if (localJson !== cloudJson) {
-      state.data = merged;
-      fixSanitaryDates2026Dec();
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state.data));
-      // Garante que registros importados (IMPORTED_SANITARY_RECORDS etc.)
-      // sejam persistidos no Render após serem adicionados localmente
+    applyCloudPayloadToState(serverShaped);
+    if (applySanitaryDateRecovery()) {
+      // já marcou como pendente e agendou o envio
+    } else if (JSON.stringify(serverShaped.farms) !== JSON.stringify(response.payload.farms)) {
+      // A normalização local acrescentou dados (ex.: registros importados):
+      // garante que eles sejam persistidos no servidor.
+      setCloudDirty(true);
       scheduleCloudPush();
-      if (isAuthenticated()) {
-        render();
-      }
+    }
+    if (isAuthenticated() && JSON.stringify(state.data.farms) !== localJson) {
+      render();
     }
   } catch (error) {
     if (error.status === 401) {
@@ -2098,6 +2374,7 @@ async function cloudPull() {
     renderSyncStatus();
   }
 }
+
 
 async function legacyHandleSyncRetryUnused() {
   if (!runtime.cloudToken) return;
@@ -2152,6 +2429,9 @@ function renderSyncStatus() {
   } else if (runtime.cloudSyncing) {
     label = "Sincronizando";
     className = "chip sync-chip sync-busy";
+  } else if (runtime.cloudDirty) {
+    label = "Envio pendente";
+    className = "chip sync-chip sync-warn";
   } else if (runtime.cloudRevision > 0) {
     label = "Sincronizado";
     className = "chip sync-chip sync-ok";
@@ -2637,6 +2917,7 @@ function completaLoginLocal(user) {
   runtime.cloudToken = null;
   runtime.cloudConflict = false;
   runtime.cloudRevision = 0;
+  restorePendingSyncState();
   setApiNotice("Modo local ativo — sincronização com o servidor indisponível. Seus dados locais estão íntegros.", "warn", { label: "Sair para reconectar", fn: () => { saveData({ skipCloud: true }); window.location.reload(); } });
   state.data.auth.sessionUserId = user.id;
   elements.loginFeedback.hidden = true;
@@ -2677,6 +2958,9 @@ async function handleLoginSubmit(event) {
     runtime.cloudToken = data.token || null;
     runtime.cloudConflict = false;
     runtime.cloudRevision = 0;
+    // Alterações que ficaram pendentes (sessão anterior, modo offline) são enviadas
+    // com merge antes de qualquer recarga da nuvem — nunca sobrescritas.
+    restorePendingSyncState();
     setApiNotice("");
     state.data.auth.sessionUserId = user.id;
     elements.loginFeedback.hidden = true;
@@ -2745,6 +3029,9 @@ function handleLogout() {
   runtime.cloudToken = null;
   runtime.cloudRevision = 0;
   runtime.cloudConflict = false;
+  // O pendente continua salvo no navegador e é enviado no próximo login.
+  runtime.cloudDirty = false;
+  runtime.cloudBase = null;
   setApiNotice("");
   saveData({ skipCloud: true });
   if (elements.manageUsersDialog.open) {
@@ -10267,7 +10554,8 @@ function handleSanitarySubmit(event) {
     categoryName: categoryLabel,
     product,
     potreiro,
-    notes
+    notes,
+    updatedAt: new Date().toISOString()
   };
 
   if (editingId) {
@@ -10287,6 +10575,7 @@ function handleSanitarySubmit(event) {
       id: createMovementId(),
       code: generateSanitaryCode(farm),
       farmId: farm.id,
+      createdAt: new Date().toISOString(),
       ...recordPayload
     });
   }
