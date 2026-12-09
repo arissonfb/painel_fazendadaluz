@@ -103,8 +103,10 @@ const MOVEMENT_TYPES = [
   { value: "nascimento", label: "Nascimento", direction: 1 },
   { value: "morte", label: "Morte", direction: -1 },
   { value: "ajuste", label: "Ajuste manual", direction: 0 },
-  { value: "transferencia", label: "Transferência", direction: 0 }
+  { value: "transferencia", label: "Transferência entre potreiros", direction: 0 },
+  { value: "transferencia_fazenda", label: "Transferência entre fazendas", direction: 0 }
 ];
+const FARM_TRANSFER_TYPE = "transferencia_fazenda";
 
 // Tipos cujos cards/atalhos já definem a operação de forma inequívoca —
 // o campo Tipo é travado nessa única opção em vez de listar todas as operações
@@ -887,6 +889,9 @@ const runtime = {
   apiNoticeMessage: "",
   apiNoticeLevel: "info",
   editingMovement: null,  // { farmId, movementId } when editing an existing movement
+  editingFarmTransfer: null, // transferId da transferência entre fazendas em edição
+  pwaInstallPrompt: null,
+  farmTransferKeepDestCategory: false,
   potrManej: { farmId: null, potreirosId: null, type: "transferencia", photoDrafts: [] },
   movementsSearch: "",
   movementsPage: 0,
@@ -1010,6 +1015,15 @@ const elements = {
   movementPotreiroLabel: document.getElementById("movementPotreiroLabel"),
   movementPotreiro: document.getElementById("movementPotreiro"),
   movementPotreirowDestWrap: document.getElementById("movementPotreirowDestWrap"),
+  movementDestFarmWrap: document.getElementById("movementDestFarmWrap"),
+  movementDestFarm: document.getElementById("movementDestFarm"),
+  movementDestCategoryWrap: document.getElementById("movementDestCategoryWrap"),
+  movementDestCategory: document.getElementById("movementDestCategory"),
+  movementDestFarmPotreiroWrap: document.getElementById("movementDestFarmPotreiroWrap"),
+  movementDestFarmPotreiro: document.getElementById("movementDestFarmPotreiro"),
+  movementTransferDocWrap: document.getElementById("movementTransferDocWrap"),
+  movementTransferDoc: document.getElementById("movementTransferDoc"),
+  movementTransferSummary: document.getElementById("movementTransferSummary"),
   movementPotreiroDest: document.getElementById("movementPotreiroDest"),
   adjustDirectionWrap: document.getElementById("adjustDirectionWrap"),
   adjustDirection: document.getElementById("adjustDirection"),
@@ -1428,6 +1442,7 @@ function boot() {
     showStartupError(error);
   }
   startAutoSync();
+  registerPwa();
   // Internet voltou: envia na hora o que ficou pendente (sem esperar o próximo ciclo).
   window.addEventListener("online", () => {
     if (runtime.cloudDirty && runtime.cloudToken) {
@@ -1444,6 +1459,70 @@ function boot() {
       event.returnValue = "Há alterações ainda não enviadas para a nuvem.";
     }
   });
+}
+
+// ─── PWA: funciona sem internet e pode ser instalado no celular/computador ─────
+
+const PWA_INSTALL_DISMISSED_KEY = "painelPecuario.installDismissed";
+
+function registerPwa() {
+  if (!("serviceWorker" in navigator) || !/^https?:$/.test(window.location.protocol)) return;
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.register("./sw.js").then((registration) => {
+    // Verifica atualizações periodicamente (abas que ficam abertas o dia todo no campo).
+    window.setInterval(() => registration.update().catch(() => {}), 30 * 60 * 1000);
+  }).catch((error) => console.warn("Não foi possível ativar o modo offline.", error));
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (hadController) showAppBanner("update");
+  });
+  if (navigator.storage?.persist) {
+    navigator.storage.persist().catch(() => {});
+  }
+  window.addEventListener("beforeinstallprompt", (event) => {
+    event.preventDefault();
+    runtime.pwaInstallPrompt = event;
+    let dismissed = false;
+    try { dismissed = window.localStorage.getItem(PWA_INSTALL_DISMISSED_KEY) === "1"; } catch { dismissed = false; }
+    if (!dismissed) showAppBanner("install");
+  });
+  window.addEventListener("appinstalled", () => {
+    runtime.pwaInstallPrompt = null;
+    document.getElementById("appBanner")?.remove();
+  });
+}
+
+function showAppBanner(kind) {
+  document.getElementById("appBanner")?.remove();
+  const banner = document.createElement("div");
+  banner.id = "appBanner";
+  banner.className = "app-banner";
+  banner.setAttribute("role", "status");
+  const isUpdate = kind === "update";
+  banner.innerHTML = `
+    <span>${isUpdate
+      ? "Nova versão do painel disponível."
+      : "Instale o painel neste aparelho para abrir mesmo sem internet."}</span>
+    <button type="button" class="app-banner-action">${isUpdate ? "Atualizar" : "Instalar"}</button>
+    <button type="button" class="app-banner-close" aria-label="Fechar">×</button>`;
+  banner.querySelector(".app-banner-action").addEventListener("click", async () => {
+    if (isUpdate) {
+      window.location.reload();
+      return;
+    }
+    const prompt = runtime.pwaInstallPrompt;
+    banner.remove();
+    if (!prompt) return;
+    prompt.prompt();
+    try { await prompt.userChoice; } catch { /* ignore */ }
+    runtime.pwaInstallPrompt = null;
+  });
+  banner.querySelector(".app-banner-close").addEventListener("click", () => {
+    banner.remove();
+    if (!isUpdate) {
+      try { window.localStorage.setItem(PWA_INSTALL_DISMISSED_KEY, "1"); } catch { /* ignore */ }
+    }
+  });
+  document.body.appendChild(banner);
 }
 
 function startAutoSync() {
@@ -2351,7 +2430,10 @@ async function cloudPull() {
     setCloudBase(JSON.stringify(serverShaped), revision);
     const localJson = JSON.stringify(state.data.farms);
     applyCloudPayloadToState(serverShaped);
-    if (applySanitaryDateRecovery()) {
+    const datesRecovered = applySanitaryDateRecovery();
+    const transfersMigrated = migrateLegacyFarmTransfers();
+    if (transfersMigrated) saveData();
+    if (datesRecovered || transfersMigrated) {
       // já marcou como pendente e agendou o envio
     } else if (JSON.stringify(serverShaped.farms) !== JSON.stringify(response.payload.farms)) {
       // A normalização local acrescentou dados (ex.: registros importados):
@@ -3883,11 +3965,18 @@ function bindEvents() {
     syncMovementPotreirosOptions();
     updateSaleFieldVisibility();
     updateMovementCategoryTotal();
+    syncFarmTransferFields();
   });
   elements.movementCategory.addEventListener("change", () => {
     syncMovementPotreirosOptions();
     updateMovementCategoryTotal();
+    if (elements.movementType.value === FARM_TRANSFER_TYPE) syncFarmTransferDestOptions();
   });
+  elements.movementDestFarm?.addEventListener("change", syncFarmTransferDestOptions);
+  [elements.movementDestCategory, elements.movementDestFarmPotreiro, elements.movementPotreiro].forEach((el) => {
+    el?.addEventListener("change", updateFarmTransferSummary);
+  });
+  elements.movementQuantity.addEventListener("input", updateFarmTransferSummary);
 
   elements.movementType.addEventListener("change", () => {
     updateMovementFormForType(elements.movementType.value);
@@ -4204,8 +4293,8 @@ function renderOverviewPanel() {
     const monthly = summarizePeriod(farm, state.filters.year, state.filters.month);
     const sales = summarizeSalePeriod(farm, state.filters.year, state.filters.month);
     const purchases = summarizePurchasePeriod(farm, state.filters.year, state.filters.month);
-    accumulator.entries += monthly.byType.compra + monthly.byType.nascimento + monthly.adjustPositive;
-    accumulator.exits += monthly.byType.venda + monthly.byType.consumo + monthly.byType.morte + monthly.adjustNegative;
+    accumulator.entries += getSummaryEntries(monthly);
+    accumulator.exits += getSummaryExits(monthly);
     accumulator.saldo += monthly.saldo;
     accumulator.salesValue += sales.totalValue;
     accumulator.purchaseValue += purchases.totalValue;
@@ -4242,8 +4331,8 @@ function renderOverviewPanel() {
             </div>
           </div>
           <div class="farm-card-chips">
-            <span class="chip chip-entry">+${formatInteger(movements.byType.compra + movements.byType.nascimento)} ent.</span>
-            <span class="chip chip-exit">-${formatInteger(movements.byType.venda + movements.byType.morte + movements.byType.consumo)} saí.</span>
+            <span class="chip chip-entry">+${formatInteger(movements.byType.compra + movements.byType.nascimento + (movements.transferIn || 0))} ent.</span>
+            <span class="chip chip-exit">-${formatInteger(movements.byType.venda + movements.byType.morte + movements.byType.consumo + (movements.transferOut || 0))} saí.</span>
           </div>
         </div>
         <div class="ops-farm-metrics">
@@ -4484,13 +4573,15 @@ function renderOpsPanel(farm) {
   const isTotalView = state.data.selectedFarmId === TOTAL_FARM_ID;
   const farms = isTotalView ? getAllFarms() : [farm].filter(Boolean);
 
-  const counts = { compra: 0, venda: 0, transferencia: 0, morte: 0, consumo: 0, nascimento: 0 };
+  const counts = { compra: 0, venda: 0, transferencia: 0, transferencia_fazenda: 0, morte: 0, consumo: 0, nascimento: 0 };
   farms.forEach((f) => {
     (f.movements || []).forEach((m) => {
       const yr = (m.date || "").slice(0, 4);
       const mo = (m.date || "").slice(5, 7);
       if (state.filters.year !== "all" && yr !== String(state.filters.year)) return;
       if (state.filters.month !== "all" && mo !== String(state.filters.month).padStart(2, "0")) return;
+      // No consolidado, cada transferência entre fazendas conta uma vez (pela saída).
+      if (isTotalView && isFarmTransfer(m) && m.delta > 0) return;
       if (Object.prototype.hasOwnProperty.call(counts, m.type)) {
         counts[m.type] += Number(m.quantity || 0);
       }
@@ -4501,7 +4592,8 @@ function renderOpsPanel(farm) {
     { key: "compra",        label: "Compra",          color: "#3d8c5a" },
     { key: "nascimento",    label: "Nascimento",       color: "#4caf50" },
     { key: "venda",         label: "Venda",            color: "#c9a84c" },
-    { key: "transferencia", label: "Transferência",    color: "#5b8dd9" },
+    { key: "transferencia", label: "Entre potreiros",  color: "#5b8dd9" },
+    { key: "transferencia_fazenda", label: "Entre fazendas", color: "#3f6fb5" },
     { key: "consumo",       label: "Abate / Consumo",  color: "#d4845a" },
     { key: "morte",         label: "Morte",            color: "#c0392b" },
   ];
@@ -4585,12 +4677,12 @@ function renderPrimarySummaryCards(farm) {
     },
     {
       title: "Entradas no período",
-      value: formatInteger(filteredData.byType.compra + filteredData.byType.nascimento + filteredData.adjustPositive),
+      value: formatInteger(getSummaryEntries(filteredData)),
       detail: "compras, nascimentos e ajustes positivos"
     },
     {
       title: "Saídas no período",
-      value: formatInteger(filteredData.byType.venda + filteredData.byType.consumo + filteredData.byType.morte + filteredData.adjustNegative),
+      value: formatInteger(getSummaryExits(filteredData)),
       detail: "vendas, consumo, mortes e ajustes negativos"
     },
     {
@@ -5368,8 +5460,8 @@ function renderGlobalSummary() {
     accumulator.animais += getFarmTotal(farm);
     accumulator.declaredTotal += Number(farm.declaredTotal || 0);
     accumulator.allocatedAnimals += getRegisteredPotreroAnimals(farm);
-    accumulator.entradas += monthly.byType.compra + monthly.byType.nascimento + monthly.adjustPositive;
-    accumulator.saidas += monthly.byType.venda + monthly.byType.consumo + monthly.byType.morte + monthly.adjustNegative;
+    accumulator.entradas += getSummaryEntries(monthly);
+    accumulator.saidas += getSummaryExits(monthly);
     accumulator.sanitario += getFilteredSanitaryRecords(farm).length;
     accumulator.monthlyRecords += getFilteredMonthlyRecords(farm).length;
     return accumulator;
@@ -5402,8 +5494,8 @@ function renderGlobalSummary() {
             </div>
           </div>
           <div class="farm-card-chips">
-            <span class="chip chip-entry">+${formatInteger(summary.byType.compra + summary.byType.nascimento)} ent.</span>
-            <span class="chip chip-exit">-${formatInteger(summary.byType.venda + summary.byType.morte + summary.byType.consumo)} saí.</span>
+            <span class="chip chip-entry">+${formatInteger(summary.byType.compra + summary.byType.nascimento + (summary.transferIn || 0))} ent.</span>
+            <span class="chip chip-exit">-${formatInteger(summary.byType.venda + summary.byType.morte + summary.byType.consumo + (summary.transferOut || 0))} saí.</span>
           </div>
         </div>
         <div class="ops-farm-metrics">
@@ -5613,8 +5705,8 @@ function renderSummaryCards(farm) {
   const totalAnimals = getFarmTotal(farm);
   const monthlyData = summarizePeriod(farm, state.filters.year, state.filters.month);
   const annualData = summarizePeriod(farm, state.filters.year, "all");
-  const purchasesAndBirths = monthlyData.byType.compra + monthlyData.byType.nascimento + monthlyData.adjustPositive;
-  const salesAndLosses = monthlyData.byType.venda + monthlyData.byType.consumo + monthlyData.byType.morte + monthlyData.adjustNegative;
+  const purchasesAndBirths = getSummaryEntries(monthlyData);
+  const salesAndLosses = getSummaryExits(monthlyData);
 
   const cards = [
     { title: "Rebanho atual", value: formatInteger(totalAnimals), detail: "Estoque total da fazenda selecionada" },
@@ -5749,6 +5841,7 @@ const MOVEMENT_TYPE_STYLES = {
   consumo: "badge-warn",
   ajuste: "badge-neutral",
   transferencia: "badge-neutral",
+  transferencia_fazenda: "badge-neutral",
   sanitario: "badge-ok"
 };
 
@@ -6159,11 +6252,239 @@ function applyMovementEffect(farm, movement) {
   updatePotreroQuantitiesFromAllocation(farm);
 }
 
+// ─── Transferência entre fazendas ─────────────────────────────────────────────
+// Uma transferência gera DOIS lançamentos ligados pelo mesmo transferId:
+//   saída   (fazenda de origem,  delta −q, transferRole "saida")
+//   entrada (fazenda de destino, delta +q, transferRole "entrada")
+// Não conta como compra/venda/abate: aparece como "Transf. entrada/saída" nos relatórios
+// e se anula na visão consolidada. Excluir ou editar uma ponta afeta as duas.
+
+function isFarmTransfer(movement) {
+  return movement?.type === FARM_TRANSFER_TYPE;
+}
+
+function createTransferId() {
+  return `trf-${createMovementId()}`;
+}
+
+function getFarmTransferPair(transferId) {
+  const pair = { saida: null, entrada: null };
+  if (!transferId) return pair;
+  getAllFarms().forEach((farm) => {
+    (farm.movements || []).forEach((movement) => {
+      if (movement.transferId !== transferId || !isFarmTransfer(movement)) return;
+      const role = movement.transferRole === "entrada" || movement.delta > 0 ? "entrada" : "saida";
+      pair[role] = { farm, movement };
+    });
+  });
+  return pair;
+}
+
+function findMovementCategory(farm, movement) {
+  return farm.categories.find((c) => c.id === movement.categoryId)
+    || farm.categories.find((c) => normalizeText(c.name) === normalizeText(movement.categoryName || ""));
+}
+
+// Sugere a categoria correspondente na fazenda de destino: primeiro pelo nome
+// (os ids se repetem entre fazendas com nomes diferentes), depois pelo id — sempre da mesma espécie.
+function suggestDestinationCategory(destFarm, sourceCategory) {
+  if (!destFarm || !sourceCategory) return null;
+  const species = normalizeSpecies(sourceCategory.species);
+  const sameSpecies = destFarm.categories.filter((c) => normalizeSpecies(c.species) === species);
+  return sameSpecies.find((c) => normalizeText(c.name) === normalizeText(sourceCategory.name))
+    || sameSpecies.find((c) => c.id === sourceCategory.id)
+    || null;
+}
+
+function createDestinationCategory(destFarm, sourceCategory) {
+  let id = sourceCategory.id;
+  if (destFarm.categories.some((c) => c.id === id)) {
+    id = `${slugify(sourceCategory.name) || "categoria"}-${Math.random().toString(16).slice(2, 6)}`;
+  }
+  const category = {
+    id,
+    name: sourceCategory.name,
+    quantity: 0,
+    allocation: { [UNALLOCATED_POTREIRO_KEY]: 0 },
+    species: normalizeSpecies(sourceCategory.species)
+  };
+  destFarm.categories.push(category);
+  return category;
+}
+
+function getPotreroLabel(farm, potreroId) {
+  if (!potreroId || potreroId === UNALLOCATED_POTREIRO_KEY) return "Sem potreiro";
+  return getPotreroEntries(farm).find((p) => p.id === potreroId)?.name || potreroId;
+}
+
+// Registra (ou re-registra, na edição) uma transferência. Retorna { error } ou { saida, entrada }.
+function registerFarmTransfer(options) {
+  const {
+    sourceFarm, destFarm, sourceCategory, destCategoryId, quantity, date,
+    originPotreiro = UNALLOCATED_POTREIRO_KEY, destPotreiro = UNALLOCATED_POTREIRO_KEY,
+    notes = "", transferDoc = "", previous = null
+  } = options;
+
+  if (!sourceFarm || !destFarm) return { error: "Selecione as fazendas de origem e de destino." };
+  if (sourceFarm.id === destFarm.id) return { error: "A fazenda de destino precisa ser diferente da origem. Para mudar de potreiro na mesma fazenda, use \"Transferência entre potreiros\"." };
+  if (!sourceCategory) return { error: "Selecione a categoria." };
+  if (!date) return { error: "Informe a data da transferência." };
+  if (!Number.isInteger(quantity) || quantity < 1) return { error: "Informe a quantidade de animais." };
+
+  ensureCategoryAllocation(sourceCategory);
+  const available = Number(sourceCategory.allocation[originPotreiro] || 0);
+  if (available < quantity) {
+    return { error: `Apenas ${formatInteger(available)} animais de "${sourceCategory.name}" estão em "${getPotreroLabel(sourceFarm, originPotreiro)}" na ${sourceFarm.name}.` };
+  }
+
+  let destCategory = destCategoryId && destCategoryId !== "__new__"
+    ? destFarm.categories.find((c) => c.id === destCategoryId)
+    : null;
+  if (destCategory && normalizeSpecies(destCategory.species) !== normalizeSpecies(sourceCategory.species)) {
+    return { error: "A categoria de destino é de outra espécie. Escolha uma categoria da mesma espécie." };
+  }
+  if (!destCategory) destCategory = createDestinationCategory(destFarm, sourceCategory);
+
+  const now = new Date().toISOString();
+  const transferId = previous?.transferId || createTransferId();
+  const doc = String(transferDoc || "").trim();
+  const common = {
+    type: FARM_TRANSFER_TYPE, date, quantity, value: 0, saleDetails: null, purchaseDetails: null,
+    notes, transferId, transferDoc: doc, sourceId: "", photos: [],
+    userModified: true, updatedAt: now
+  };
+  const saida = {
+    ...common,
+    id: previous?.saidaId || createMovementId(),
+    code: previous?.saidaCode || generateMovementCode(sourceFarm),
+    categoryId: sourceCategory.id,
+    categoryName: sourceCategory.name,
+    delta: -quantity,
+    potreiro: originPotreiro,
+    transferRole: "saida",
+    transferFarmId: destFarm.id,
+    transferFarmName: destFarm.name,
+    transferCategoryName: destCategory.name,
+    createdAt: previous?.createdAt || now
+  };
+  const entrada = {
+    ...common,
+    id: previous?.entradaId || createMovementId(),
+    code: previous?.entradaCode || generateMovementCode(destFarm),
+    categoryId: destCategory.id,
+    categoryName: destCategory.name,
+    delta: quantity,
+    potreiro: destPotreiro,
+    transferRole: "entrada",
+    transferFarmId: sourceFarm.id,
+    transferFarmName: sourceFarm.name,
+    transferCategoryName: sourceCategory.name,
+    createdAt: previous?.createdAt || now
+  };
+
+  applyMovementEffect(sourceFarm, saida);
+  applyMovementEffect(destFarm, entrada);
+  sourceFarm.movements.push(saida);
+  destFarm.movements.push(entrada);
+  return { saida, entrada };
+}
+
+// Desfaz as duas pontas. Recusa se os animais já saíram da fazenda de destino.
+function undoFarmTransfer(transferId, { force = false } = {}) {
+  const pair = getFarmTransferPair(transferId);
+  if (pair.entrada && !force) {
+    const destCategory = findMovementCategory(pair.entrada.farm, pair.entrada.movement);
+    const available = Number(destCategory?.quantity || 0);
+    if (destCategory && available < pair.entrada.movement.quantity) {
+      return { error: `A ${pair.entrada.farm.name} tem só ${formatInteger(available)} animais em "${destCategory.name}" — parte dos transferidos já foi vendida ou movimentada. Ajuste esses lançamentos antes de desfazer a transferência.` };
+    }
+  }
+  ["saida", "entrada"].forEach((role) => {
+    const side = pair[role];
+    if (!side) return;
+    revertMovementEffect(side.farm, side.movement);
+    side.farm.movements = side.farm.movements.filter((m) => m.id !== side.movement.id);
+  });
+  return { pair };
+}
+
+function describeFarmTransfer(movement) {
+  const doc = movement.transferDoc ? ` · Guia ${movement.transferDoc}` : "";
+  const otherCat = movement.transferCategoryName && normalizeText(movement.transferCategoryName) !== normalizeText(movement.categoryName || "")
+    ? ` (${movement.transferCategoryName})` : "";
+  return movement.transferRole === "entrada" || movement.delta > 0
+    ? `Recebido de ${movement.transferFarmName || movement.transferFarmId || "outra fazenda"}${otherCat}${doc}`
+    : `Enviado para ${movement.transferFarmName || movement.transferFarmId || "outra fazenda"}${otherCat}${doc}`;
+}
+
+function deleteFarmTransfer(farmId, movementId) {
+  const farm = state.data.farms[farmId];
+  const movement = farm?.movements.find((m) => m.id === movementId);
+  if (!movement) return;
+  const pair = getFarmTransferPair(movement.transferId);
+  const from = pair.saida?.farm.name || movement.transferFarmName || "?";
+  const to = pair.entrada?.farm.name || movement.transferFarmName || "?";
+  if (!confirm(`Excluir a transferência de ${formatInteger(movement.quantity)} ${movement.categoryName} de ${from} para ${to} em ${formatDate(movement.date)}?\n\nOs dois lançamentos (saída e entrada) serão removidos e o estoque das duas fazendas será revertido.`)) return;
+  const result = undoFarmTransfer(movement.transferId);
+  if (result.error) { alert(result.error); return; }
+  const label = `Transferência excluída: ${formatInteger(movement.quantity)} ${movement.categoryName} de ${from} para ${to} (${formatDate(movement.date)})`;
+  [pair.saida, pair.entrada].filter(Boolean).forEach((side) => {
+    logAuditEvent("Exclusão", "movimentação", label, { farmId: side.farm.id, farmName: side.farm.name, recordCode: side.movement.code || "" });
+  });
+  saveData();
+  render();
+}
+
+// Converte transferências antigas (gravadas como "consumo" na origem + "compra" no destino,
+// com observação "Transferência de X para Y") em transferências ligadas. Idempotente.
+function migrateLegacyFarmTransfers() {
+  let converted = 0;
+  const farms = getAllFarms();
+  farms.forEach((sourceFarm) => {
+    (sourceFarm.movements || []).forEach((out) => {
+      if (out.type !== "consumo" || !/Transfer[eê]ncia de /i.test(out.notes || "")) return;
+      const destFarm = farms.find((f) => f.id !== sourceFarm.id && new RegExp(`(→|->)\\s*${escapeRegExp(f.name)}\\s*$`).test(out.notes || ""));
+      if (!destFarm) return;
+      const incoming = (destFarm.movements || []).find((m) => m.type === "compra"
+        && m.date === out.date && Number(m.quantity) === Number(out.quantity)
+        && normalizeText(m.categoryName) === normalizeText(out.categoryName)
+        && new RegExp(`(←|<-)\\s*${escapeRegExp(sourceFarm.name)}\\s*$`).test(m.notes || ""));
+      if (!incoming) return;
+      const transferId = createTransferId();
+      const cleanNotes = (text) => String(text || "").replace(/\s*(→|->|←|<-)\s*[^→←<>-]+$/, "").trim();
+      const now = new Date().toISOString();
+      Object.assign(out, {
+        type: FARM_TRANSFER_TYPE, transferId, transferRole: "saida", transferFarmId: destFarm.id,
+        transferFarmName: destFarm.name, transferCategoryName: incoming.categoryName, transferDoc: "",
+        notes: cleanNotes(out.notes), userModified: true, updatedAt: now
+      });
+      Object.assign(incoming, {
+        type: FARM_TRANSFER_TYPE, transferId, transferRole: "entrada", transferFarmId: sourceFarm.id,
+        transferFarmName: sourceFarm.name, transferCategoryName: out.categoryName, transferDoc: "",
+        notes: cleanNotes(incoming.notes), userModified: true, updatedAt: now
+      });
+      converted += 1;
+    });
+  });
+  if (converted) {
+    logAuditEvent("Correção", "movimentação", `${converted} transferência(s) entre fazendas antigas reclassificadas (antes contavam como abate + compra)`);
+  }
+  return converted;
+}
+
+function escapeRegExp(text) {
+  return String(text || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function deleteMovement(farmId, movementId) {
   const farm = state.data.farms[farmId];
   if (!farm) return;
   const movement = farm.movements.find((m) => m.id === movementId);
   if (!movement) return;
+  if (isFarmTransfer(movement)) {
+    deleteFarmTransfer(farmId, movementId);
+    return;
+  }
 
   const label = `${capitalize(movement.type)} de ${formatInteger(movement.quantity)} ${movement.categoryName} em ${formatDate(movement.date)}`;
   if (!confirm(`Excluir este lançamento?\n\n${label}\n\nO estoque da categoria será revertido.`)) return;
@@ -6184,6 +6505,10 @@ function openEditMovementDialog(farmId, movementId) {
   if (!farm) return;
   const movement = farm.movements.find((m) => m.id === movementId);
   if (!movement) return;
+  if (isFarmTransfer(movement)) {
+    openFarmTransferEditor(movement.transferId);
+    return;
+  }
 
   runtime.editingMovement = { farmId, movementId };
 
@@ -6413,6 +6738,10 @@ function getOperationalInsights(farm, year = state.filters.year, month = state.f
 
 function getMovementNotes(movement) {
   const notes = movement.notes || "";
+  if (isFarmTransfer(movement)) {
+    const transferText = describeFarmTransfer(movement);
+    return notes ? `${transferText}. ${notes}` : transferText;
+  }
   if (movement.type !== "venda" || !movement.saleDetails) {
     return notes || "-";
   }
@@ -7258,25 +7587,19 @@ function handlePotrManejSubmit(event) {
       updatePotreroQuantitiesFromAllocation(sourceFarm);
       sourceFarm.movements.push({ id: createMovementId(), code: generateMovementCode(sourceFarm), type: "transferencia", date, categoryId, categoryName: category.name, quantity: qty, delta: 0, value: 0, saleDetails: null, notes, potreiro: sourcePotreroId, potreiroDest: destPotreroId, sourceId: "", photos: [] });
     } else {
+      // Transferência entre fazendas: lançamentos ligados (saída + entrada), sem contar como abate/compra.
       const destFarm = state.data.farms[destFarmId];
       if (!destFarm) return;
-      const transferNote = notes || `Transferência de ${sourceFarm.name} para ${destFarm.name}`;
-
-      category.quantity -= qty;
-      category.allocation[sourcePotreroId] = Math.max(0, originQty - qty);
-      updatePotreroQuantitiesFromAllocation(sourceFarm);
-      sourceFarm.movements.push({ id: createMovementId(), code: generateMovementCode(sourceFarm), type: "consumo", date, categoryId, categoryName: category.name, quantity: qty, delta: -qty, value: 0, saleDetails: null, notes: `${transferNote} -> ${destFarm.name}`, potreiro: sourcePotreroId, sourceId: "", photos: [] });
-
-      let destCategory = destFarm.categories.find((c) => c.id === categoryId);
-      if (!destCategory) {
-        destCategory = { id: categoryId, name: category.name, quantity: 0 };
-        destFarm.categories.push(destCategory);
-      }
-      ensureCategoryAllocation(destCategory);
-      destCategory.quantity += qty;
-      destCategory.allocation[destPotreroId] = (Number(destCategory.allocation[destPotreroId] || 0)) + qty;
-      updatePotreroQuantitiesFromAllocation(destFarm);
-      destFarm.movements.push({ id: createMovementId(), code: generateMovementCode(destFarm), type: "compra", date, categoryId, categoryName: category.name, quantity: qty, delta: qty, value: 0, saleDetails: null, notes: `${transferNote} <- ${sourceFarm.name}`, potreiro: destPotreroId, sourceId: "", photos: [] });
+      const suggestion = suggestDestinationCategory(destFarm, category);
+      const result = registerFarmTransfer({
+        sourceFarm, destFarm, sourceCategory: category,
+        destCategoryId: suggestion?.id || "__new__",
+        quantity: qty, date,
+        originPotreiro: sourcePotreroId, destPotreiro: destPotreroId,
+        notes
+      });
+      if (result.error) { alert(result.error); return; }
+      logFarmTransferAudit("Adição", result, sourceFarm, destFarm);
     }
 
     saveData();
@@ -8301,7 +8624,7 @@ function renderMonthlyInventoryPanel(farm) {
     acc.saldo += getMonthlyInventorySaldo(row, selectedOperations);
     MONTHLY_INVENTORY_OPERATIONS.forEach((op) => { acc[op.value] += Number(row.totals[op.value] || 0); });
     return acc;
-  }, { opening: 0, saldo: 0, compra: 0, venda: 0, morte: 0, consumo: 0, nascimento: 0 });
+  }, createInventoryTotals({ opening: 0, saldo: 0 }));
 
   const columnCount = 2 + MONTHLY_INVENTORY_OPERATIONS.length + 1;
   let lastSpecies = null;
@@ -8439,8 +8762,8 @@ function renderMovementChart(farm) {
     const summary = summarizePeriod(farm, state.filters.year, month);
     return {
       label: MONTH_NAMES[monthIndex].slice(0, 3),
-      entradas: summary.byType.compra + summary.byType.nascimento + summary.adjustPositive,
-      saidas: summary.byType.venda + summary.byType.consumo + summary.byType.morte + summary.adjustNegative,
+      entradas: getSummaryEntries(summary),
+      saidas: getSummaryExits(summary),
       saldo: summary.netChange
     };
   });
@@ -8894,6 +9217,9 @@ function getMovementDialogFarm() {
 
 function openMovementDialog(initialType) {
   runtime.editingMovement = null;
+  runtime.editingFarmTransfer = null;
+  if (elements.movementTransferDoc) elements.movementTransferDoc.value = "";
+  if (elements.movementDestFarm) elements.movementDestFarm.value = "";
   elements.movementType.classList.remove("select-locked");
   if (elements.movementCategory) elements.movementCategory.classList.remove("select-locked");
   elements.movementQuantity.classList.remove("select-locked");
@@ -9640,6 +9966,7 @@ function updateMovementFormForType(type) {
     renderMovementPhotoDrafts();
   }
   updateSaleFieldVisibility();
+  toggleFarmTransferFields(type === FARM_TRANSFER_TYPE);
 }
 
 function updateSaleFieldVisibility() {
@@ -9931,7 +10258,7 @@ function syncMovementPotreirosOptions() {
 
   const typeMeta = MOVEMENT_TYPES.find((t) => t.value === type);
   const isExit = typeMeta?.direction === -1;
-  const isTransfer = type === "transferencia";
+  const isTransfer = type === "transferencia" || type === FARM_TRANSFER_TYPE;
   const potreiros = getPotreroEntries(farm);
   const categoryId = elements.movementCategory?.value;
   const category = farm.categories.find((c) => c.id === categoryId);
@@ -10102,11 +10429,201 @@ function updateSanitaryPotreroMode() {
   }
 }
 
+// ─── Formulário: transferência entre fazendas ─────────────────────────────────
+
+function toggleFarmTransferFields(isFarmTransferType) {
+  [elements.movementDestFarmWrap, elements.movementDestCategoryWrap, elements.movementDestFarmPotreiroWrap, elements.movementTransferDocWrap, elements.movementTransferSummary]
+    .forEach((el) => { if (el) el.hidden = !isFarmTransferType; });
+  if (!isFarmTransferType) return;
+  if (elements.movementValueWrap) elements.movementValueWrap.hidden = true;
+  if (elements.movementPotreirowDestWrap) elements.movementPotreirowDestWrap.hidden = true;
+  if (elements.movementPotreiroLabel) elements.movementPotreiroLabel.textContent = "Potreiro de origem";
+  elements.movementDialogTitle.textContent = runtime.editingFarmTransfer ? "Editar transferência entre fazendas" : "Transferência entre fazendas";
+  syncFarmTransferFields();
+}
+
+function syncFarmTransferFields() {
+  if (!elements.movementDestFarm || elements.movementType.value !== FARM_TRANSFER_TYPE) return;
+  const sourceFarm = getMovementDialogFarm();
+  const previousDest = elements.movementDestFarm.value;
+  const others = getAllFarms().filter((f) => !sourceFarm || f.id !== sourceFarm.id);
+  elements.movementDestFarm.innerHTML = [
+    '<option value="">Selecione a fazenda de destino</option>',
+    ...others.map((f) => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.name)}</option>`)
+  ].join("");
+  if (others.some((f) => f.id === previousDest)) elements.movementDestFarm.value = previousDest;
+  syncFarmTransferDestOptions();
+}
+
+function syncFarmTransferDestOptions() {
+  const sourceFarm = getMovementDialogFarm();
+  const destFarm = state.data.farms[elements.movementDestFarm?.value];
+  const sourceCategory = sourceFarm?.categories.find((c) => c.id === elements.movementCategory.value);
+  const prevCategory = elements.movementDestCategory.value;
+  const prevPotreiro = elements.movementDestFarmPotreiro.value;
+
+  if (!destFarm) {
+    elements.movementDestCategory.innerHTML = '<option value="">Escolha a fazenda de destino</option>';
+    elements.movementDestFarmPotreiro.innerHTML = '<option value="">Escolha a fazenda de destino</option>';
+    updateFarmTransferSummary();
+    return;
+  }
+
+  const species = normalizeSpecies(sourceCategory?.species);
+  const sameSpecies = destFarm.categories.filter((c) => normalizeSpecies(c.species) === species);
+  const suggestion = suggestDestinationCategory(destFarm, sourceCategory);
+  const hasExactName = sourceCategory && sameSpecies.some((c) => normalizeText(c.name) === normalizeText(sourceCategory.name));
+  elements.movementDestCategory.innerHTML = [
+    ...sameSpecies.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${formatInteger(Number(c.quantity || 0))} cab.)</option>`),
+    sourceCategory && !hasExactName ? `<option value="__new__">➕ Criar "${escapeHtml(sourceCategory.name)}" na ${escapeHtml(destFarm.name)}</option>` : ""
+  ].join("") || '<option value="__new__">Criar categoria no destino</option>';
+  const optionValues = Array.from(elements.movementDestCategory.options).map((o) => o.value);
+  if (runtime.farmTransferKeepDestCategory && optionValues.includes(prevCategory)) {
+    elements.movementDestCategory.value = prevCategory;
+  } else {
+    elements.movementDestCategory.value = suggestion?.id || (optionValues.includes("__new__") ? "__new__" : optionValues[0] || "");
+  }
+  runtime.farmTransferKeepDestCategory = false;
+
+  elements.movementDestFarmPotreiro.innerHTML = [
+    `<option value="${UNALLOCATED_POTREIRO_KEY}">Sem potreiro</option>`,
+    ...getPotreroEntries(destFarm).map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
+  ].join("");
+  if (Array.from(elements.movementDestFarmPotreiro.options).some((o) => o.value === prevPotreiro)) {
+    elements.movementDestFarmPotreiro.value = prevPotreiro;
+  }
+  updateFarmTransferSummary();
+}
+
+function updateFarmTransferSummary() {
+  if (!elements.movementTransferSummary) return;
+  const sourceFarm = getMovementDialogFarm();
+  const destFarm = state.data.farms[elements.movementDestFarm?.value];
+  const sourceCategory = sourceFarm?.categories.find((c) => c.id === elements.movementCategory.value);
+  const qty = Number(elements.movementQuantity.value || 0);
+  if (!sourceFarm || !destFarm || !sourceCategory || !qty) {
+    elements.movementTransferSummary.textContent = "Os animais saem do estoque da fazenda de origem e entram no da fazenda de destino. Não conta como compra, venda nem abate.";
+    return;
+  }
+  const destOption = elements.movementDestCategory.selectedOptions[0];
+  const destName = elements.movementDestCategory.value === "__new__"
+    ? `${sourceCategory.name} (nova categoria)`
+    : (destFarm.categories.find((c) => c.id === elements.movementDestCategory.value)?.name || destOption?.textContent || "");
+  elements.movementTransferSummary.textContent = `${formatInteger(qty)} × ${sourceCategory.name}: ${sourceFarm.name} (${getPotreroLabel(sourceFarm, elements.movementPotreiro.value)}) → ${destFarm.name} · ${destName} (${getPotreroLabel(destFarm, elements.movementDestFarmPotreiro.value)}).`;
+}
+
+function logFarmTransferAudit(action, result, sourceFarm, destFarm) {
+  const { saida, entrada } = result;
+  const doc = saida.transferDoc ? ` · Guia ${saida.transferDoc}` : "";
+  const details = `Transferência entre fazendas: ${formatInteger(saida.quantity)} ${saida.categoryName} de ${sourceFarm.name} para ${destFarm.name} (${entrada.categoryName})${doc}`;
+  logAuditEvent(action, "movimentação", details, { farmId: sourceFarm.id, farmName: sourceFarm.name, recordCode: saida.code || "" });
+  logAuditEvent(action, "movimentação", details, { farmId: destFarm.id, farmName: destFarm.name, recordCode: entrada.code || "" });
+}
+
+function handleFarmTransferSubmit(sourceFarm) {
+  const editingId = runtime.editingFarmTransfer;
+  const destFarm = state.data.farms[elements.movementDestFarm.value];
+  const sourceCategory = sourceFarm.categories.find((c) => c.id === elements.movementCategory.value);
+  const options = {
+    sourceFarm,
+    destFarm,
+    sourceCategory,
+    destCategoryId: elements.movementDestCategory.value,
+    quantity: Number(elements.movementQuantity.value),
+    date: elements.movementDate.value,
+    originPotreiro: elements.movementPotreiro?.value || UNALLOCATED_POTREIRO_KEY,
+    destPotreiro: elements.movementDestFarmPotreiro.value || UNALLOCATED_POTREIRO_KEY,
+    notes: elements.movementNotes.value.trim(),
+    transferDoc: elements.movementTransferDoc.value
+  };
+
+  let undone = null;
+  if (editingId) {
+    const pair = getFarmTransferPair(editingId);
+    if (!pair.saida || !pair.entrada) {
+      alert("Não foi possível localizar as duas pontas desta transferência. Exclua e registre novamente.");
+      return;
+    }
+    options.previous = {
+      transferId: editingId,
+      saidaId: pair.saida.movement.id, saidaCode: pair.saida.movement.code,
+      entradaId: pair.entrada.movement.id, entradaCode: pair.entrada.movement.code,
+      createdAt: pair.saida.movement.createdAt
+    };
+    const undo = undoFarmTransfer(editingId);
+    if (undo.error) { alert(undo.error); return; }
+    undone = pair;
+  }
+
+  const result = registerFarmTransfer(options);
+  if (result.error) {
+    if (undone) {
+      // Restaura a transferência original intacta
+      ["saida", "entrada"].forEach((role) => {
+        const side = undone[role];
+        side.farm.movements.push(side.movement);
+        applyMovementEffect(side.farm, side.movement);
+      });
+    }
+    alert(result.error);
+    return;
+  }
+
+  logFarmTransferAudit(editingId ? "Edição" : "Adição", result, sourceFarm, destFarm);
+  runtime.editingFarmTransfer = null;
+  saveData();
+  populateYearFilter();
+  resetMovementPhotoDrafts();
+  elements.movementDialog.close();
+  render();
+}
+
+function openFarmTransferEditor(transferId) {
+  const pair = getFarmTransferPair(transferId);
+  if (!pair.saida || !pair.entrada) {
+    alert("Não foi possível localizar as duas pontas desta transferência. Exclua e registre novamente.");
+    return;
+  }
+  const out = pair.saida.movement;
+  const sourceFarm = pair.saida.farm;
+  const sourceCategory = findMovementCategory(sourceFarm, out);
+
+  openMovementDialog(FARM_TRANSFER_TYPE);
+  runtime.editingFarmTransfer = transferId;
+  syncMovementFarmOptions(sourceFarm.id);
+  if (elements.movementFarmWrap) elements.movementFarmWrap.hidden = true;
+  runtime.movementSpecies = normalizeSpecies(sourceCategory?.species);
+  renderMovementSpeciesSwitch();
+  syncMovementCategoryOptionsForFarm(sourceFarm);
+  elements.movementCategory.value = sourceCategory?.id || out.categoryId;
+  syncMovementPotreirosOptions();
+  elements.movementPotreiro.value = out.potreiro || UNALLOCATED_POTREIRO_KEY;
+  elements.movementQuantity.value = out.quantity;
+  elements.movementDate.value = out.date;
+  elements.movementNotes.value = out.notes || "";
+  elements.movementTransferDoc.value = out.transferDoc || "";
+  toggleFarmTransferFields(true);
+  elements.movementDestFarm.value = pair.entrada.farm.id;
+  syncFarmTransferDestOptions();
+  elements.movementDestCategory.value = findMovementCategory(pair.entrada.farm, pair.entrada.movement)?.id || "__new__";
+  elements.movementDestFarmPotreiro.value = pair.entrada.movement.potreiro || UNALLOCATED_POTREIRO_KEY;
+  updateFarmTransferSummary();
+}
+
 async function handleMovementSubmit(event) {
   event.preventDefault();
   const farm = getMovementDialogFarm();
   if (!farm || farm.id === TOTAL_FARM_ID) {
     alert("Selecione uma fazenda específica para registrar movimentações.");
+    return;
+  }
+
+  if (elements.movementType.value === FARM_TRANSFER_TYPE) {
+    if (runtime.editingMovement) {
+      alert("Um lançamento existente não pode virar transferência entre fazendas. Exclua-o e registre uma nova transferência.");
+      return;
+    }
+    handleFarmTransferSubmit(farm);
     return;
   }
 
@@ -10692,8 +11209,11 @@ function summarizePeriod(farm, year, month) {
     adjustPositive: 0,
     adjustNegative: 0,
     saleValue: 0,
-    byType: { compra: 0, venda: 0, consumo: 0, nascimento: 0, morte: 0, ajuste: 0, transferencia: 0 }
+    transferIn: 0,
+    transferOut: 0,
+    byType: { compra: 0, venda: 0, consumo: 0, nascimento: 0, morte: 0, ajuste: 0, transferencia: 0, transferencia_fazenda: 0 }
   };
+  const isConsolidated = farm.id === TOTAL_FARM_ID;
 
   farm.movements.forEach((movement) => {
     const movementDate = new Date(movement.date);
@@ -10706,7 +11226,9 @@ function summarizePeriod(farm, year, month) {
     }
 
     summary.totalMovements += 1;
-    summary.byType[movement.type] += movement.quantity;
+    if (Object.prototype.hasOwnProperty.call(summary.byType, movement.type) && movement.type !== "transferencia") {
+      summary.byType[movement.type] += movement.quantity;
+    }
     summary.netChange += movement.delta;
     summary.totalValue += Number(movement.value || 0);
     if (movement.type === "venda") {
@@ -10724,12 +11246,31 @@ function summarizePeriod(farm, year, month) {
       summary.byType.transferencia += movement.quantity;
       summary.totalMovements -= 1; // don't count transfers as stock movements
     }
+    if (isFarmTransfer(movement)) {
+      // Na visão consolidada a transferência entre fazendas se anula (sai de uma, entra na outra).
+      if (isConsolidated) {
+        summary.totalMovements -= 1;
+        summary.netChange -= movement.delta;
+      } else if (movement.delta > 0) {
+        summary.transferIn += movement.quantity;
+      } else {
+        summary.transferOut += movement.quantity;
+      }
+    }
   });
 
-  summary.saldo = summary.byType.compra + summary.byType.nascimento + summary.adjustPositive
-    - summary.byType.venda - summary.byType.consumo - summary.byType.morte - summary.adjustNegative;
+  summary.saldo = getSummaryEntries(summary) - getSummaryExits(summary);
 
   return summary;
+}
+
+// Entradas/saídas de estoque do período (compras, nascimentos, ajustes e transferências entre fazendas)
+function getSummaryEntries(summary) {
+  return summary.byType.compra + summary.byType.nascimento + summary.adjustPositive + (summary.transferIn || 0);
+}
+
+function getSummaryExits(summary) {
+  return summary.byType.venda + summary.byType.consumo + summary.byType.morte + summary.adjustNegative + (summary.transferOut || 0);
 }
 
 function getFilteredSanitaryRecords(farm, year = state.filters.year, month = state.filters.month) {
@@ -10788,8 +11329,23 @@ const MONTHLY_INVENTORY_OPERATIONS = [
   { value: "morte", label: "Morte", sign: -1 },
   { value: "consumo", label: "Abate/Consumo", sign: -1 },
   { value: "nascimento", label: "Nascimento", sign: 1 },
-  { value: "compra", label: "Compra", sign: 1 }
+  { value: "compra", label: "Compra", sign: 1 },
+  { value: "transf_entrada", label: "Transf. entrada", sign: 1 },
+  { value: "transf_saida", label: "Transf. saída", sign: -1 }
 ];
+
+// Operação da planilha mensal a que um lançamento pertence (transferência entre fazendas
+// vira "Transf. entrada" ou "Transf. saída" conforme o lado).
+function getInventoryOperation(movement) {
+  if (isFarmTransfer(movement)) return movement.delta > 0 ? "transf_entrada" : "transf_saida";
+  return movement.type;
+}
+
+function createInventoryTotals(extra = {}) {
+  const totals = { ...extra };
+  MONTHLY_INVENTORY_OPERATIONS.forEach((op) => { totals[op.value] = 0; });
+  return totals;
+}
 
 function openMonthlyInventoryReportDialog() {
   if (!elements.monthlyInventoryReportDialog) return;
@@ -10911,8 +11467,8 @@ function buildMonthlyInventoryRows(farm, selection) {
         species: speciesByName.get(name) || DEFAULT_SPECIES,
         current: 0,
         opening: 0,
-        totals: { compra: 0, venda: 0, morte: 0, consumo: 0, nascimento: 0 },
-        allTotals: { compra: 0, venda: 0, morte: 0, consumo: 0, nascimento: 0 },
+        totals: createInventoryTotals(),
+        allTotals: createInventoryTotals(),
         deathNotes: []
       });
     }
@@ -10927,15 +11483,16 @@ function buildMonthlyInventoryRows(farm, selection) {
 
   farm.movements
     .filter((movement) => matchesMonthlyInventoryPeriod(movement, selection.year, selection.month))
-    .filter((movement) => allOperations.has(movement.type))
+    .filter((movement) => allOperations.has(getInventoryOperation(movement)))
     .forEach((movement) => {
       const categoryName = movement.categoryName || "Sem categoria";
       if (!selectedCategories.has(categoryName)) return;
       const quantity = Number(movement.quantity || 0);
+      const operation = getInventoryOperation(movement);
       const row = ensureRow(categoryName);
-      row.allTotals[movement.type] += quantity;
-      if (selectedOperations.has(movement.type)) {
-        row.totals[movement.type] += quantity;
+      row.allTotals[operation] += quantity;
+      if (selectedOperations.has(operation)) {
+        row.totals[operation] += quantity;
         if (movement.type === "morte" && movement.notes) {
           row.deathNotes.push(movement.notes);
         }
@@ -10943,12 +11500,8 @@ function buildMonthlyInventoryRows(farm, selection) {
     });
 
   rowsByCategory.forEach((row) => {
-    row.opening = row.current
-      - row.allTotals.compra
-      - row.allTotals.nascimento
-      + row.allTotals.venda
-      + row.allTotals.morte
-      + row.allTotals.consumo;
+    row.opening = row.current - MONTHLY_INVENTORY_OPERATIONS.reduce(
+      (total, op) => total + op.sign * Number(row.allTotals[op.value] || 0), 0);
   });
 
   return [...rowsByCategory.values()]
@@ -11012,7 +11565,7 @@ function appendMonthlyInventoryFarmPage(doc, farm, selection, periodLabel) {
       acc[operation.value] += Number(row.totals[operation.value] || 0);
     });
     return acc;
-  }, { opening: 0, saldo: 0, compra: 0, venda: 0, morte: 0, consumo: 0, nascimento: 0 });
+  }, createInventoryTotals({ opening: 0, saldo: 0 }));
 
   const foot = [["Soma", formatInteger(totals.opening)]];
   operationColumns.forEach((operation) => {

@@ -7,7 +7,15 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Yrsa:wght@500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=20260817a">
+  <link rel="stylesheet" href="./styles.css?v=20261209a">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <meta name="theme-color" content="#233d2d">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Da Luz">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/icons/favicon-32.png">
+  <link rel="apple-touch-icon" href="./assets/icons/apple-touch-icon.png">
 </head>
 <body class="login-mode">
   <section class="splash-shell" id="splashShell" aria-label="Tela de abertura">
@@ -260,9 +268,13 @@
               </div>
               <div class="register-menu-group">
                 <span class="register-menu-label">Movimentação</span>
+                <button type="button" class="register-menu-item rmi-transferencia" data-mov="transferencia_fazenda" role="menuitem">
+                  <span class="rmi-icon">🚚</span>
+                  <div class="rmi-text"><strong>Entre fazendas</strong><span>Enviar animais para outra fazenda</span></div>
+                </button>
                 <button type="button" class="register-menu-item rmi-transferencia" data-mov="transferencia" role="menuitem">
                   <span class="rmi-icon">🔄</span>
-                  <div class="rmi-text"><strong>Transferência</strong><span>Mover animais entre fazendas</span></div>
+                  <div class="rmi-text"><strong>Entre potreiros</strong><span>Mover animais dentro da fazenda</span></div>
                 </button>
               </div>
               <div class="register-menu-group">
@@ -1004,6 +1016,23 @@
           Potreiro de destino
           <select id="movementPotreiroDest"></select>
         </label>
+        <label id="movementDestFarmWrap" hidden>
+          Fazenda de destino
+          <select id="movementDestFarm"></select>
+        </label>
+        <label id="movementDestCategoryWrap" hidden>
+          Categoria no destino
+          <select id="movementDestCategory"></select>
+        </label>
+        <label id="movementDestFarmPotreiroWrap" hidden>
+          Potreiro na fazenda de destino
+          <select id="movementDestFarmPotreiro"></select>
+        </label>
+        <label id="movementTransferDocWrap" hidden>
+          Nº da guia / documento (opcional)
+          <input type="text" id="movementTransferDoc" maxlength="60" placeholder="Ex.: GTA, guía DICOSE">
+        </label>
+        <p class="form-span-2 field-note" id="movementTransferSummary" hidden></p>
         <div class="form-span-2" id="movCategoryTotalWrap" hidden>
           <p class="category-total-hint" id="movCategoryTotalHint"></p>
         </div>
@@ -1402,6 +1431,14 @@
           <label class="scope-option">
             <input type="checkbox" name="monthlyInventoryOperations" value="consumo" checked>
             <div><strong>Abate/Consumo</strong><span>Baixas por abate ou consumo interno.</span></div>
+          </label>
+          <label class="scope-option">
+            <input type="checkbox" name="monthlyInventoryOperations" value="transf_entrada" checked>
+            <div><strong>Transf. entrada</strong><span>Animais recebidos de outra fazenda.</span></div>
+          </label>
+          <label class="scope-option">
+            <input type="checkbox" name="monthlyInventoryOperations" value="transf_saida" checked>
+            <div><strong>Transf. saída</strong><span>Animais enviados para outra fazenda.</span></div>
           </label>
         </div>
       </div>
@@ -1936,10 +1973,10 @@
     </form>
   </dialog>
 
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+  <script src="./assets/chart.umd.min.js"></script>
   <script src="./assets/jspdf.umd.min.js"></script>
   <script src="./assets/jspdf.autotable.min.js"></script>
-  <script src="./app.js?v=20261209a"></script>
+  <script src="./app.js?v=20261209b"></script>
   <script src="./minuano-ai.js?v=20260926d"></script>
   <script src="./minuano-app.js?v=20260926d"></script>
 </body>
